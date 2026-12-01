@@ -118,7 +118,7 @@ pipeline {
             }
 
             environment {
-                PATH+ANSIBLE = '/opt/ansible-venv/bin'
+                PATH = '/opt/ansible-venv/bin:/opt/java/openjdk/bin:/usr/local/bin:/usr/bin:/bin'
                 ANSIBLE_HOST_KEY_CHECKING = 'True'
             }
 
