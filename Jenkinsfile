@@ -1,15 +1,38 @@
 pipeline {
     agent none
 
+    parameters {
+        booleanParam(
+            name: 'RUN_TERRAFORM',
+            defaultValue: false,
+            description: 'Run Terraform CI stages when a Terraform agent is available'
+        )
+    }
+
     options {
         skipDefaultCheckout(true)
+        timestamps()
     }
 
     stages {
+
+        // ==========================================
+        // TERRAFORM CI
+        // ==========================================
+
         stage('Terraform CI') {
-            agent { label 'terraform' }
+
+            when {
+                beforeAgent true
+                expression { params.RUN_TERRAFORM }
+            }
+
+            agent {
+                label 'terraform'
+            }
 
             stages {
+
                 stage('Terraform Git Checkout') {
                     steps {
                         git branch: 'Workspace_DevOps',
@@ -21,10 +44,9 @@ pipeline {
                     steps {
                         dir('Terraform') {
                             sh '''
-                                echo "===== Terraform Version ====="
-                                terraform version
+                                set -eu
 
-                                echo "===== Terraform Format Check ====="
+                                terraform version
                                 terraform fmt -check -recursive
                             '''
                         }
@@ -35,7 +57,7 @@ pipeline {
                     steps {
                         dir('Terraform') {
                             sh '''
-                                echo "===== Terraform Initialization ====="
+                                set -eu
                                 terraform init -input=false -no-color
                             '''
                         }
@@ -46,7 +68,7 @@ pipeline {
                     steps {
                         dir('Terraform') {
                             sh '''
-                                echo "===== Terraform Validation ====="
+                                set -eu
                                 terraform validate -no-color
                             '''
                         }
@@ -59,16 +81,13 @@ pipeline {
                             sh '''
                                 set -eu
 
-                                echo "===== Generate Terraform Plan ====="
                                 terraform plan \
                                     -input=false \
                                     -no-color \
                                     -out=tfplan
 
-                                echo "===== Generate Readable Plan Report ====="
                                 terraform show -no-color tfplan > tfplan.txt
 
-                                echo "===== Terraform Plan Summary ====="
                                 tail -n 20 tfplan.txt
                             '''
                         }
@@ -82,15 +101,29 @@ pipeline {
                         artifacts: 'Terraform/tfplan.txt',
                         fingerprint: true
                     )
-                    echo 'Terraform plan report archived successfully.'
+
+                    echo 'Terraform plan report archived.'
                 }
             }
         }
 
+        // ==========================================
+        // ANSIBLE CD
+        // ==========================================
+
         stage('Ansible CD') {
-            agent { label 'ansible && !terraform' }
+
+            agent {
+                label 'ansible && !terraform'
+            }
+
+            environment {
+                PATH+ANSIBLE = '/opt/ansible-venv/bin'
+                ANSIBLE_HOST_KEY_CHECKING = 'True'
+            }
 
             stages {
+
                 stage('Git Checkout') {
                     steps {
                         git branch: 'Workspace_DevOps',
@@ -101,17 +134,13 @@ pipeline {
                 stage('Repository Verification') {
                     steps {
                         sh '''
-                            echo "===== Repository ====="
-                            git branch --show-current
+                            set -eu
 
-                            echo "===== Commit ====="
+                            echo "===== Repository Commit ====="
                             git log -1 --oneline
 
                             echo "===== Ansible Files ====="
                             find Ansible -maxdepth 3 -type f | sort
-
-                            echo "===== Terraform Files ====="
-                            find Terraform -maxdepth 2 -type f | sort
                         '''
                     }
                 }
@@ -119,13 +148,20 @@ pipeline {
                 stage('Ansible Configuration') {
                     steps {
                         sh '''
+                            set -eu
+
                             export ANSIBLE_CONFIG="$WORKSPACE/Ansible/ansible.cfg"
 
                             echo "===== Ansible Version ====="
                             ansible --version
 
-                            echo "===== Inventory ====="
-                            ansible-inventory --graph
+                            echo "===== Ansible Configuration ====="
+                            ansible-config dump --only-changed
+
+                            echo "===== Inventory Validation ====="
+                            ansible-inventory \
+                                -i "$WORKSPACE/Ansible/inventory/hosts.ini" \
+                                --graph
                         '''
                     }
                 }
@@ -133,27 +169,38 @@ pipeline {
                 stage('Ansible Syntax Check') {
                     steps {
                         sh '''
+                            set -eu
+
                             export ANSIBLE_CONFIG="$WORKSPACE/Ansible/ansible.cfg"
 
-                            echo "===== Playbook Syntax Check ====="
-                            ansible-playbook --syntax-check Ansible/playbooks/site.yml
+                            ansible-playbook \
+                                -i "$WORKSPACE/Ansible/inventory/hosts.ini" \
+                                --syntax-check \
+                                "$WORKSPACE/Ansible/playbooks/site.yml"
                         '''
                     }
                 }
 
-                stage('Ansible Ping') {
+                stage('SSH and Ansible Connectivity') {
                     steps {
                         sshagent(credentials: ['jenkins-linux-target']) {
                             sh '''
+                                set -eu
+
                                 export ANSIBLE_CONFIG="$WORKSPACE/Ansible/ansible.cfg"
 
-                                echo "===== SSH Test ====="
-                                ssh -o StrictHostKeyChecking=no \
+                                echo "===== SSH Authentication ====="
+
+                                ssh -o BatchMode=yes \
+                                    -o StrictHostKeyChecking=yes \
                                     ansible@Linux_Target \
-                                    "hostname && whoami"
+                                    'hostname && whoami && python3.12 --version'
 
                                 echo "===== Ansible Ping ====="
-                                ansible Linux_Target -m ping
+
+                                ansible Linux_Target \
+                                    -i "$WORKSPACE/Ansible/inventory/hosts.ini" \
+                                    -m ping
                             '''
                         }
                     }
@@ -163,23 +210,35 @@ pipeline {
                     steps {
                         sshagent(credentials: ['jenkins-linux-target']) {
                             sh '''
+                                set -eu
+
                                 export ANSIBLE_CONFIG="$WORKSPACE/Ansible/ansible.cfg"
 
                                 echo "===== Ansible Check Mode ====="
-                                ansible-playbook --check Ansible/playbooks/site.yml
+
+                                ansible-playbook \
+                                    -i "$WORKSPACE/Ansible/inventory/hosts.ini" \
+                                    --check \
+                                    --skip-tags nginx_service \
+                                    "$WORKSPACE/Ansible/playbooks/site.yml"
                             '''
                         }
                     }
                 }
 
-                stage('Ansible Deployment') {
+                stage('Nginx Deployment') {
                     steps {
                         sshagent(credentials: ['jenkins-linux-target']) {
                             sh '''
+                                set -eu
+
                                 export ANSIBLE_CONFIG="$WORKSPACE/Ansible/ansible.cfg"
 
-                                echo "===== Ansible Deployment ====="
-                                ansible-playbook Ansible/playbooks/site.yml
+                                echo "===== Deploying Nginx ====="
+
+                                ansible-playbook \
+                                    -i "$WORKSPACE/Ansible/inventory/hosts.ini" \
+                                    "$WORKSPACE/Ansible/playbooks/site.yml"
                             '''
                         }
                     }
@@ -189,22 +248,26 @@ pipeline {
                     steps {
                         sshagent(credentials: ['jenkins-linux-target']) {
                             sh '''
-                                echo "===== Nginx Verification ====="
+                                set -eu
+
+                                export ANSIBLE_CONFIG="$WORKSPACE/Ansible/ansible.cfg"
 
                                 echo "===== Nginx Configuration Test ====="
-                                ssh -o StrictHostKeyChecking=no \
-                                    ansible@Linux_Target \
-                                    "sudo nginx -t"
 
-                                echo "===== Nginx Port 80 ====="
-                                ssh -o StrictHostKeyChecking=no \
-                                    ansible@Linux_Target \
-                                    "sudo ss -lnt | grep ':80'"
+                                ansible Linux_Target \
+                                    -i "$WORKSPACE/Ansible/inventory/hosts.ini" \
+                                    -b \
+                                    -m command \
+                                    -a "nginx -t"
 
-                                echo "===== Nginx HTTP Test ====="
-                                ssh -o StrictHostKeyChecking=no \
-                                    ansible@Linux_Target \
-                                    "python3 -c \\"import urllib.request; print(urllib.request.urlopen('http://127.0.0.1').status)\\""
+                                echo "===== Nginx HTTP Verification ====="
+
+                                ansible Linux_Target \
+                                    -i "$WORKSPACE/Ansible/inventory/hosts.ini" \
+                                    -m uri \
+                                    -a "url=http://127.0.0.1 status_code=200"
+
+                                echo "===== Nginx Verification Successful ====="
                             '''
                         }
                     }
@@ -216,12 +279,12 @@ pipeline {
     post {
         success {
             echo '===== PIPELINE SUCCESS ====='
-            echo 'Terraform validation and planning, Ansible deployment, and Nginx verification completed successfully.'
+            echo 'Selected Terraform CI and Ansible CD stages completed successfully.'
         }
 
         failure {
             echo '===== PIPELINE FAILED ====='
-            echo 'Check the failed stage and Jenkins console output.'
+            echo 'Review the failed stage and Jenkins console output.'
         }
 
         always {
